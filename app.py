@@ -121,13 +121,18 @@ def submit():
     if not client:
         return jsonify({"error": f"Unknown client: {client_id}"}), 400
 
+    message = {
+        "from": FROM_EMAIL,
+        "to": client["email"],
+        "subject": f"New Estimate Request — {client['name']}",
+        "html": build_email_html(client["name"], fields),
+    }
+    # Optional. Other clients omit this and stay a single To address.
+    if client.get("cc"):
+        message["cc"] = client["cc"]
+
     try:
-        resend.Emails.send({
-            "from": FROM_EMAIL,
-            "to": client["email"],
-            "subject": f"New Estimate Request — {client['name']}",
-            "html": build_email_html(client["name"], fields),
-        })
+        resend.Emails.send(message)
     except Exception as e:
         app.logger.error(f"Resend error: {e}")
         return jsonify({"error": "Failed to send email"}), 500
