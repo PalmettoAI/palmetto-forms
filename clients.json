@@ -8,9 +8,33 @@
   {
     "id": "palmetto-ai",
     "name": "PalmettoAI Automation",
-    "email": "deniz@palmettoaiautomation.com"
-  }
-  ,{
+    "email": "deniz@palmettoaiautomation.com",
+    "strict": true,
+    "require_token": true,
+    "allowed_fields": [
+      "name",
+      "email",
+      "website",
+      "business",
+      "business_name",
+      "phone",
+      "industry",
+      "call_volume",
+      "source",
+      "message"
+    ],
+    "own_domains": [
+      "palmettoaiautomation.com"
+    ],
+    "own_names": [
+      "Palmetto AI Automation",
+      "PalmettoAI Automation",
+      "Palmetto AI",
+      "PalmettoAI",
+      "palmettoaiautomation.com"
+    ]
+  },
+  {
     "id": "bernard-cleaning",
     "name": "Bernard Commercial Cleaning LLC",
     "email": "Bernardcommclean@gmail.com"

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 import os
-import re
 import json
 import resend
+import spam_filter
 from flask import Flask, request, redirect, jsonify
 from flask_cors import CORS
 from waitress import serve
@@ -14,50 +14,16 @@ resend.api_key = os.environ.get("RESEND_API_KEY", "")
 FROM_EMAIL = os.environ.get("FROM_EMAIL", "forms@palmettoaiautomation.com")
 CLIENTS_FILE = os.path.join(os.path.dirname(__file__), "clients.json")
 
-SKIP_FIELDS = {"client_id", "_redirect", "_honeypot"}
-
-# Spam filter — every rule below is decisive on its own, so keep each one
-# strict enough that a real local-business lead can't trip it.
-URL_RE = re.compile(r"https?://|www\.", re.IGNORECASE)
-CYRILLIC_RE = re.compile(r"[Ѐ-ӿ]")
-MARKUP_RE = re.compile(r"\[url=|\[link=|<a\s+href", re.IGNORECASE)
-SPAM_PHRASES = [
-    # pharma / adult
-    "viagra", "cialis", "porn", "escort service", "sex chat", "onlyfans",
-    # gambling
-    "casino", "online gambling", "betting site",
-    # money schemes
-    "crypto invest", "bitcoin invest", "binary options", "forex signal",
-    "earn money online", "make money online", "make money fast",
-    "payday loan", "quick loan", "loan offer",
-    # unsolicited seo/marketing pitches (their offer, not a service request)
-    "buy backlinks", "backlinks package", "guest post", "cheap seo",
-    "monthly seo package", "we can rank your", "rank your website on",
-    "first page of google", "increase your website traffic", "dofollow",
-    # bot artifacts
-    "telegra.ph", "t.me/", "xevil", "captcha bypass",
-]
+SKIP_FIELDS = {"client_id", "_redirect", "_honeypot", "_t"}
 
 
-def spam_reasons(data, fields):
-    """Return the list of reasons a submission is obvious spam (empty = clean)."""
-    reasons = []
-    if data.get("_honeypot", "").strip():
-        reasons.append("honeypot filled")
-    text = " ".join(fields.values()).lower()
-    url_count = len(URL_RE.findall(text))
-    if url_count >= 3:
-        reasons.append(f"{url_count} links")
-    if URL_RE.search(fields.get("name", "")):
-        reasons.append("link in name field")
-    if MARKUP_RE.search(text):
-        reasons.append("html/bbcode markup")
-    if CYRILLIC_RE.search(text):
-        reasons.append("cyrillic text")
-    hits = [p for p in SPAM_PHRASES if p in text]
-    if hits:
-        reasons.append("phrases: " + ", ".join(hits[:5]))
-    return reasons
+def client_ip():
+    return (
+        request.headers.get("CF-Connecting-IP")
+        or request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        or request.remote_addr
+        or ""
+    )
 
 
 def load_clients():
@@ -103,14 +69,6 @@ def submit():
 
     fields = {k: v for k, v in data.items() if k not in SKIP_FIELDS and v.strip()}
 
-    reasons = spam_reasons(data, fields)
-    if reasons:
-        # Pretend success so bots don't learn what tripped the filter
-        app.logger.warning(
-            f"Spam blocked [{client_id}] from {data.get('email', '?')}: {'; '.join(reasons)}"
-        )
-        return redirect(redirect_url, 302)
-
     try:
         clients = load_clients()
     except Exception as e:
@@ -120,6 +78,25 @@ def submit():
     client = clients.get(client_id)
     if not client:
         return jsonify({"error": f"Unknown client: {client_id}"}), 400
+
+    reasons = spam_filter.base_reasons(data, fields)
+    if client.get("strict"):
+        if client.get("require_token"):
+            why = spam_filter.token_problem(data.get("_t", ""))
+            if why:
+                reasons.append(why)
+        reasons += spam_filter.strict_reasons(data, fields, client)
+    if spam_filter.rate_limited(client_ip()):
+        reasons.append("rate limit (>3 per 10 min from one IP)")
+
+    if reasons:
+        # Pretend success so bots don't learn what tripped the filter
+        preview = " ".join(fields.get("message", "").split())[:160]
+        app.logger.warning(
+            f"Spam blocked [{client_id}] from {fields.get('name', '?')!r} <{data.get('email', '?')}>"
+            f" ip={client_ip()}: {'; '.join(reasons)} | msg={preview!r}"
+        )
+        return redirect(redirect_url, 302)
 
     message = {
         "from": FROM_EMAIL,
@@ -138,6 +115,15 @@ def submit():
         return jsonify({"error": "Failed to send email"}), 500
 
     return redirect(redirect_url, 302)
+
+
+@app.route("/token", methods=["GET"])
+def token():
+    """Signed page-load timestamp. form-guard.js puts it in the form's _t field;
+    bots that POST straight to /submit never have one."""
+    resp = jsonify({"t": spam_filter.make_token()})
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 @app.route("/health", methods=["GET"])
