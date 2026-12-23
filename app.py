@@ -86,16 +86,28 @@ def submit():
             if why:
                 reasons.append(why)
         reasons += spam_filter.strict_reasons(data, fields, client)
+    if client.get("guard") == "maxx-estimate":
+        reasons += spam_filter.maxx_reasons(data, fields)
     if spam_filter.rate_limited(client_ip()):
         reasons.append("rate limit (>3 per 10 min from one IP)")
 
     if reasons:
-        # Pretend success so bots don't learn what tripped the filter
+        # Pretend success so bots don't learn what tripped the filter.
+        # maxx-pro logs the recoverable lead fields; other clients keep the
+        # original name/email/preview line.
         preview = " ".join(fields.get("message", "").split())[:160]
-        app.logger.warning(
-            f"Spam blocked [{client_id}] from {fields.get('name', '?')!r} <{data.get('email', '?')}>"
-            f" ip={client_ip()}: {'; '.join(reasons)} | msg={preview!r}"
-        )
+        if client.get("guard") == "maxx-estimate":
+            who = spam_filter.maxx_display_name(data, fields) or "?"
+            recover = json.dumps(spam_filter.maxx_recover_fields(data), ensure_ascii=False)
+            app.logger.warning(
+                f"Spam blocked [{client_id}] from {who!r} <{data.get('email', '?')}>"
+                f" ip={client_ip()}: {'; '.join(reasons)} | msg={preview!r} recover={recover}"
+            )
+        else:
+            app.logger.warning(
+                f"Spam blocked [{client_id}] from {fields.get('name', '?')!r} <{data.get('email', '?')}>"
+                f" ip={client_ip()}: {'; '.join(reasons)} | msg={preview!r}"
+            )
         return redirect(redirect_url, 302)
 
     message = {

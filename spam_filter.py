@@ -1,6 +1,6 @@
 """Spam filter for palmetto-forms.
 
-Two tiers:
+Three tiers:
   * base rules  — every client. Each rule is decisive on its own and strict
                   enough that a real local-business lead can't trip it.
   * strict mode — clients with "strict": true in clients.json (PalmettoAI's own
@@ -8,6 +8,11 @@ Two tiers:
                   straight to /submit), field whitelist, English-only, and a
                   vendor-pitch detector ("we offer…", "I work at…", "quick call?").
                   Goal: only prospective clients asking for something get through.
+  * maxx-estimate guard — clients with "guard": "maxx-estimate" (MAXX Pro).
+                  Matches the live Free Estimate form (fname/lname/phone/service;
+                  email and message optional). Allows Spanish and short notes.
+                  Does not use PalmettoAI's token or English-only rules, so the
+                  live site keeps working without a matching deploy.
 
 Every blocked submission is logged with its reasons, so false positives can be
 found in the Railway deploy logs (search "Spam blocked").
@@ -315,4 +320,131 @@ def strict_reasons(data, fields, client):
             reasons.append(why)
     elif client.get("require_message", False):
         reasons.append("empty message")
+    return reasons
+
+
+# ── maxx-estimate guard (MAXX Pro only) ───────────────────────────────────────
+# Live form at maxxprollc.com: fname, lname, phone, service required; email and
+# message optional. PalmettoAI strict mode is the wrong fit: the site does not
+# send a page token, and homeowners write in Spanish.
+MAXX_REQUIRED_FIELDS = ("fname", "lname", "phone", "service")
+MAXX_SERVICES = {
+    "interior",
+    "exterior",
+    "drywall",
+    "carpentry",
+    "pressure",
+    "repairs",
+    "flooring",
+    "fences",
+    "multiple",
+}
+MAXX_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+# Whole-message "I wanted to know your price" in Latin-script languages the
+# Robertjak bot used. A homeowner who adds the actual job still gets through.
+MAXX_PRICE_BOT_RE = re.compile(
+    r"^\W*(?:"
+    r"(?:hi|hello|hey|hola|hallo|hej|hai|bonjour|ciao|olá|ola|goedendag)[,!.\s]*)?"
+    r"(?:"
+    r"i\s+(?:just\s+)?(?:want|wanted|would like)\s+to\s+know\s+(?:your|the)\s+(?:price|prices|pricing)"
+    r"|quer[ií]a\s+saber\s+(?:tu|su|el)\s+precio"
+    r"|quer[ií]a\s+saber\s+o\s+seu\s+prezo"
+    r"|je\s+voulais\s+(?:conna[iî]tre|savoir)\s+(?:votre|ton)\s+prix"
+    r"|ich\s+wollte\s+(?:ihren|deinen|euren)\s+preis\s+(?:wissen|erfahren|kennen)"
+    r"|volevo\s+sapere\s+il\s+(?:tuo|vostro)\s+prezzo"
+    r"|ik\s+wilde\s+(?:je|uw|jouw)\s+prijs\s+weten"
+    r"|jeg\s+[øo]nskede\s+at\s+kende\s+din\s+pris"
+    r"|jag\s+ville\s+veta\s+(?:ditt|ert)\s+pris"
+    r"|saya\s+ingin\s+tahu\s+harga\s+anda"
+    r"|ek\s+wou\s+jou\s+prys\s+ken"
+    r")"
+    r"\W*$",
+    re.IGNORECASE,
+)
+# Vendor / data / proxy pitches aimed at a contractor. Phrases a homeowner
+# might use ("quick call", "I found you on Google") are left out on purpose.
+MAXX_PITCH_RES = [
+    re.compile(p, re.IGNORECASE)
+    for p in (
+        r"\blead generation\b",
+        r"\b(?:buy|buying|sell|selling|purchase|purchasing)\s+(?:exclusive\s+)?leads\b",
+        r"\b(?:exclusive|qualified|contractor|painting)\s+leads\b",
+        r"\b(?:get|getting)\s+you\s+more\s+(?:leads|jobs|customers|clients)\b",
+        r"\bmore\s+(?:leads|jobs)\s+for\s+(?:you|your)\b",
+        r"\b(?:residential\s+|rotating\s+)?prox(?:y|ies)\b",
+        r"\b(?:b2b|business)\s+(?:data|database|contacts|leads)\b",
+        r"\b(?:email|mailing|contact)\s+lists?\b",
+        r"\bseo\s+services\b",
+        r"\bour\s+(?:marketing\s+)?agency\b",
+        r"\bweb(?:site)?\s+design\s+services\b",
+        r"\bpartnership\s+opportunit",
+        r"\bvirtual\s+assistants?\b",
+        r"\bwhite[- ]?label\b",
+        r"\bguest\s+posts?\b",
+        r"\bwe\s+(?:offer|provide|specialize in)\s+(?:seo|marketing|leads?|web)",
+        r"\bincrease\s+your\s+(?:sales|revenue|bookings)\b",
+        r"\bgrow\s+your\s+(?:business|company)\b",
+        r"\b(?:scraped|purchased)\s+(?:data|contacts|emails)\b",
+        r"\bonline\s+reputation\s+management\b",
+    )
+]
+
+
+def _digit_count(text):
+    return sum(1 for c in text if c.isdigit())
+
+
+def maxx_display_name(data, fields=None):
+    fields = fields or {}
+    fname = (data.get("fname") or fields.get("fname") or "").strip()
+    lname = (data.get("lname") or fields.get("lname") or "").strip()
+    combined = f"{fname} {lname}".strip()
+    return combined or (data.get("name") or fields.get("name") or "").strip()
+
+
+def maxx_recover_fields(data):
+    """Lead fields to keep in the block log so a false positive can be re-sent."""
+    keys = ("fname", "lname", "name", "phone", "email", "service", "message")
+    return {k: data.get(k, "").strip() for k in keys if str(data.get(k, "")).strip()}
+
+
+def maxx_reasons(data, fields):
+    reasons = []
+    missing = [k for k in MAXX_REQUIRED_FIELDS if not str(data.get(k, "")).strip()]
+    if missing:
+        reasons.append("missing form fields: " + ", ".join(missing))
+
+    service = str(data.get("service", "")).strip().lower()
+    if service and service not in MAXX_SERVICES:
+        reasons.append(f"unknown service '{service}'")
+
+    phone = str(data.get("phone", "")).strip()
+    if phone and _digit_count(phone) < 7:
+        reasons.append("phone has too few digits")
+
+    email = str(data.get("email", "")).strip()
+    if email and not MAXX_EMAIL_RE.match(email):
+        reasons.append("invalid email")
+
+    fname = str(data.get("fname", "")).strip()
+    lname = str(data.get("lname", "")).strip()
+    combined = f"{fname} {lname}".strip()
+    for label, value in (("fname", fname), ("lname", lname), ("name", combined)):
+        low = value.lower()
+        if not value:
+            continue
+        if URL_RE.search(value):
+            reasons.append(f"link in {label} field")
+        if low in BOT_NAMES or low in PLACEHOLDER_VALUES:
+            reasons.append(f"known bot name '{low}'")
+
+    message = str(data.get("message") or fields.get("message") or "").strip()
+    if message:
+        if MAXX_PRICE_BOT_RE.match(message):
+            reasons.append("price-bot template")
+        hits = [rx.search(message).group(0) for rx in MAXX_PITCH_RES if rx.search(message)]
+        if hits:
+            reasons.append("vendor pitch: " + ", ".join(hits[:4]))
+        if message.lower().strip(" .!") in PLACEHOLDER_VALUES:
+            reasons.append("placeholder message")
     return reasons
