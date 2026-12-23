@@ -39,14 +39,15 @@ def fields_of(data):
     return {k: v for k, v in data.items() if k not in skip and str(v).strip()}
 
 
-def reasons_for(data, client):
+def decision_for(data, client=MAXX):
     fields = fields_of(data)
-    reasons = sf.base_reasons(data, fields)
+    base = sf.base_reasons(data, fields)
     if client.get("strict"):
-        reasons += sf.strict_reasons(data, fields, client)
+        base += sf.strict_reasons(data, fields, client)
+        return ("block" if base else "deliver"), base
     if client.get("guard") == "maxx-estimate":
-        reasons += sf.maxx_reasons(data, fields)
-    return reasons
+        return sf.maxx_decision(data, fields, base=base)
+    return ("block" if base else "deliver"), base
 
 
 LEADS = [
@@ -73,9 +74,30 @@ LEADS = [
         fname="Priya", lname="Shah", service="fences", phone="8032501193",
         email="", message="Need a couple of fence boards replaced after the storm.",
     )),
+    ("new assembly service", maxx_form(
+        service="assembly",
+        message="Need a quote to assemble a patio set and two outdoor chairs.",
+    )),
+    ("browser-accepted email without a dot", maxx_form(email="name@domain")),
+    ("typo email", maxx_form(email="maria.lopez@gmailcom")),
+    ("property manager agency wording", maxx_form(
+        fname="Denise", lname="Walsh", service="multiple",
+        message="Our agency manages three rentals that need painting before the new tenants move in.",
+    )),
+    ("painting leads to the back door", maxx_form(
+        message="The painting leads to the back door and the hallway needs a second coat.",
+    )),
+    ("landlord turnover", maxx_form(
+        fname="Chris", lname="Nguyen", service="interior",
+        message="I am the landlord. The rental at 12 Oak St needs interior paint after move-out.",
+    )),
+    ("realtor listing prep", maxx_form(
+        fname="Morgan", lname="Ellis", service="exterior",
+        message="Realtor here. Seller wants the exterior painted before photos next week.",
+    )),
 ]
 
-SPAM = [
+BLOCKED = [
     ("Robertjak fname + Spanish price bot", maxx_form(
         fname="Robertjak", lname="Bot", email="random.one@example.com",
         message="Hola, quería saber tu precio..",
@@ -91,28 +113,36 @@ SPAM = [
         fname="John", lname="Smith",
         message="Hej, jeg ønskede at kende din pris.",
     )),
-    ("lead-gen pitch", maxx_form(
+    ("honeypot filled", maxx_form(_honeypot="http://spam.test")),
+    ("link in first name", maxx_form(fname="https://spam.test", lname="User")),
+    ("non-latin price bot", maxx_form(
+        fname="Robertjak", lname="K",
+        message="Hi, მინდოდა ვიცოდე თქვენი ფასი.",
+    )),
+    ("pitch plus missing form fields", {
+        "client_id": "maxx-pro",
+        "email": "spam@example.com",
+        "message": "We offer lead generation for painting contractors.",
+        "_redirect": REDIRECT,
+    }),
+]
+
+FLAGGED = [
+    ("single lead-gen pitch", maxx_form(
         fname="Megan", lname="Draper", email="megan@example.com",
         message="We offer lead generation for painting contractors. I can get you more jobs this month.",
     )),
-    ("proxy vendor", maxx_form(
+    ("single proxy pitch", maxx_form(
         fname="Alex", lname="Nguyen", email="alex@example.com",
         message="Buy residential proxies and a B2B database of contractor emails.",
     )),
     ("direct POST missing form fields", {
         "client_id": "maxx-pro",
-        "email": "spam@example.com",
-        "message": "Need pricing for SEO",
+        "email": "homeowner@example.com",
+        "message": "Need a quote for painting",
         "_redirect": REDIRECT,
     }),
-    ("honeypot filled", maxx_form(_honeypot="http://spam.test")),
-    ("link in first name", maxx_form(fname="https://spam.test", lname="User")),
-    ("unknown service", maxx_form(service="seo-backlinks")),
-    ("junk phone", maxx_form(phone="123")),
-    ("non-latin price bot", maxx_form(
-        fname="Robertjak", lname="K",
-        message="Hi, მინდოდა ვიცოდე თქვენი ფასი.",
-    )),
+    ("junk phone only", maxx_form(phone="123")),
 ]
 
 
@@ -126,31 +156,55 @@ class MaxxGuardTests(unittest.TestCase):
         self.assertEqual(MAXX["email"], "Maxx@Maxxprollc.com")
         self.assertEqual(MAXX["cc"], "maxxprollc@gmail.com")
 
-    def test_real_leads_pass(self):
+    def test_real_leads_deliver(self):
         for label, data in LEADS:
             with self.subTest(label=label):
-                self.assertEqual(reasons_for(data, MAXX), [], label)
+                action, reasons = decision_for(data)
+                self.assertEqual(action, "deliver", f"{label}: {reasons}")
 
-    def test_spam_blocked(self):
-        for label, data in SPAM:
+    def test_strong_spam_blocked(self):
+        for label, data in BLOCKED:
             with self.subTest(label=label):
-                self.assertTrue(reasons_for(data, MAXX), label)
+                action, reasons = decision_for(data)
+                self.assertEqual(action, "block", f"{label}: {reasons}")
+
+    def test_weak_signals_flagged(self):
+        for label, data in FLAGGED:
+            with self.subTest(label=label):
+                action, reasons = decision_for(data)
+                self.assertEqual(action, "flag", f"{label}: {reasons}")
+
+    def test_unknown_service_does_not_block_by_itself(self):
+        action, reasons = decision_for(maxx_form(service="assembly"))
+        self.assertEqual(action, "deliver", reasons)
+        action, reasons = decision_for(maxx_form(service="seo-backlinks"))
+        self.assertEqual(action, "deliver", reasons)
+
+    def test_malformed_email_does_not_block_by_itself(self):
+        action, reasons = decision_for(maxx_form(email="name@domain"))
+        self.assertEqual(action, "deliver", reasons)
+
+    def test_single_pitch_does_not_block(self):
+        action, reasons = decision_for(maxx_form(
+            message="We offer lead generation for painting contractors.",
+        ))
+        self.assertEqual(action, "flag", reasons)
 
     def test_bernard_unchanged_by_maxx_guard(self):
-        # Bernard does not send fname/lname. The maxx guard must not run.
         data = {
             "client_id": "bernard-cleaning",
             "name": "Pat",
             "email": "pat@example.com",
             "message": "Need a quote for office cleaning",
         }
-        self.assertEqual(reasons_for(data, BERNARD), [])
-        self.assertEqual(sf.maxx_reasons(data, fields_of(data))[:1], ["missing form fields: fname, lname, phone, service"])
+        action, reasons = decision_for(data, BERNARD)
+        self.assertEqual(action, "deliver", reasons)
 
     def test_paa_spanish_still_uses_strict_not_maxx(self):
         data = {"name": "Ana", "email": "a@example.com", "message": "Hola, necesito pintar mi casa en Columbia"}
-        self.assertNotEqual(reasons_for({**data, "_t": "x"}, PAA), [])
-        self.assertNotIn("missing form fields: fname, lname, phone, service", reasons_for(data, PAA))
+        action, reasons = decision_for({**data, "_t": "x"}, PAA)
+        self.assertEqual(action, "block", reasons)
+        self.assertFalse(any("missing form fields" in r for r in reasons))
 
 
 class SubmitContractTests(unittest.TestCase):
@@ -182,6 +236,7 @@ class SubmitContractTests(unittest.TestCase):
         self.assertEqual(len(self.sent), 1)
         self.assertEqual(self.sent[0]["to"], "Maxx@Maxxprollc.com")
         self.assertEqual(self.sent[0]["cc"], "maxxprollc@gmail.com")
+        self.assertEqual(self.sent[0]["subject"], "New Estimate Request — MAXX Pro Painting and Home Repairs LLC")
         self.assertIn("Maria", self.sent[0]["html"])
         self.assertIn("need a quote for painting", self.sent[0]["html"])
 
@@ -192,6 +247,45 @@ class SubmitContractTests(unittest.TestCase):
         ), "203.0.113.11")
         self.assertEqual(res.status_code, 302)
         self.assertEqual(len(self.sent), 1)
+        self.assertFalse(self.sent[0]["subject"].startswith("Possible spam"))
+
+    def test_assembly_service_is_emailed(self):
+        res = self.post(maxx_form(
+            service="assembly",
+            message="Need a quote to assemble a patio set.",
+        ), "203.0.113.15")
+        self.assertEqual(res.status_code, 302)
+        self.assertEqual(len(self.sent), 1)
+        self.assertFalse(self.sent[0]["subject"].startswith("Possible spam"))
+        self.assertIn("assembly", self.sent[0]["html"])
+
+    def test_malformed_email_is_emailed(self):
+        res = self.post(maxx_form(email="name@domain"), "203.0.113.16")
+        self.assertEqual(res.status_code, 302)
+        self.assertEqual(len(self.sent), 1)
+        self.assertFalse(self.sent[0]["subject"].startswith("Possible spam"))
+
+    def test_landlord_agency_lead_is_emailed(self):
+        res = self.post(maxx_form(
+            fname="Denise", lname="Walsh",
+            message="Our agency manages three rentals that need painting before the new tenants move in.",
+        ), "203.0.113.17")
+        self.assertEqual(res.status_code, 302)
+        self.assertEqual(len(self.sent), 1)
+        self.assertFalse(self.sent[0]["subject"].startswith("Possible spam"))
+        self.assertIn("three rentals", self.sent[0]["html"])
+
+    def test_weak_signal_is_emailed_with_possible_spam_prefix(self):
+        with self.assertLogs(self.forms_app.app.logger, level="WARNING") as captured:
+            res = self.post(maxx_form(
+                message="We offer lead generation for painting contractors.",
+            ), "203.0.113.18")
+        self.assertEqual(res.status_code, 302)
+        self.assertEqual(len(self.sent), 1)
+        self.assertTrue(self.sent[0]["subject"].startswith("Possible spam — "))
+        self.assertEqual(self.sent[0]["to"], "Maxx@Maxxprollc.com")
+        self.assertEqual(self.sent[0]["cc"], "maxxprollc@gmail.com")
+        self.assertIn("Spam flagged [maxx-pro]", "\n".join(captured.output))
 
     def test_blocked_spam_looks_like_success_and_does_not_email(self):
         with self.assertLogs(self.forms_app.app.logger, level="WARNING") as captured:
@@ -219,6 +313,7 @@ class SubmitContractTests(unittest.TestCase):
         self.assertEqual(len(self.sent), 1)
         self.assertEqual(self.sent[0]["to"], "Bernardcommclean@gmail.com")
         self.assertNotIn("cc", self.sent[0])
+        self.assertFalse(self.sent[0]["subject"].startswith("Possible spam"))
 
     def test_unknown_client_still_400(self):
         res = self.post({"client_id": "nope", "_redirect": REDIRECT}, "203.0.113.14")
