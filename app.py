@@ -86,10 +86,26 @@ def submit():
             if why:
                 reasons.append(why)
         reasons += spam_filter.strict_reasons(data, fields, client)
-    if spam_filter.rate_limited(client_ip()):
+    limited = spam_filter.rate_limited(client_ip())
+    maxx_action = "deliver"
+    if client.get("guard") == "maxx-estimate":
+        maxx_action, reasons = spam_filter.maxx_decision(
+            data, fields, base=reasons, rate_limited=limited
+        )
+    elif limited:
         reasons.append("rate limit (>3 per 10 min from one IP)")
 
-    if reasons:
+    if client.get("guard") == "maxx-estimate":
+        if maxx_action == "block":
+            preview = " ".join(fields.get("message", "").split())[:160]
+            who = spam_filter.maxx_display_name(data, fields) or "?"
+            recover = json.dumps(spam_filter.maxx_recover_fields(data), ensure_ascii=False)
+            app.logger.warning(
+                f"Spam blocked [{client_id}] from {who!r} <{data.get('email', '?')}>"
+                f" ip={client_ip()}: {'; '.join(reasons)} | msg={preview!r} recover={recover}"
+            )
+            return redirect(redirect_url, 302)
+    elif reasons:
         # Pretend success so bots don't learn what tripped the filter
         preview = " ".join(fields.get("message", "").split())[:160]
         app.logger.warning(
@@ -98,11 +114,27 @@ def submit():
         )
         return redirect(redirect_url, 302)
 
+    subject = f"New Estimate Request — {client['name']}"
+    html = build_email_html(client["name"], fields)
+    if client.get("guard") == "maxx-estimate" and maxx_action == "flag":
+        subject = f"Possible spam — {subject}"
+        html = html.replace(
+            "<h2 style=\"margin:0;color:#fff;font-size:1.2rem\">New Estimate Request</h2>",
+            "<h2 style=\"margin:0;color:#fff;font-size:1.2rem\">Possible spam — New Estimate Request</h2>",
+        )
+        preview = " ".join(fields.get("message", "").split())[:160]
+        who = spam_filter.maxx_display_name(data, fields) or "?"
+        recover = json.dumps(spam_filter.maxx_recover_fields(data), ensure_ascii=False)
+        app.logger.warning(
+            f"Spam flagged [{client_id}] from {who!r} <{data.get('email', '?')}>"
+            f" ip={client_ip()}: {'; '.join(reasons)} | msg={preview!r} recover={recover}"
+        )
+
     message = {
         "from": FROM_EMAIL,
         "to": client["email"],
-        "subject": f"New Estimate Request — {client['name']}",
-        "html": build_email_html(client["name"], fields),
+        "subject": subject,
+        "html": html,
     }
     # Optional. Other clients omit this and stay a single To address.
     if client.get("cc"):

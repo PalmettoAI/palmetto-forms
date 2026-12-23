@@ -1,6 +1,6 @@
 """Spam filter for palmetto-forms.
 
-Two tiers:
+Three tiers:
   * base rules  — every client. Each rule is decisive on its own and strict
                   enough that a real local-business lead can't trip it.
   * strict mode — clients with "strict": true in clients.json (PalmettoAI's own
@@ -8,9 +8,18 @@ Two tiers:
                   straight to /submit), field whitelist, English-only, and a
                   vendor-pitch detector ("we offer…", "I work at…", "quick call?").
                   Goal: only prospective clients asking for something get through.
+  * maxx-estimate guard — clients with "guard": "maxx-estimate" (MAXX Pro).
+                  Matches the live Free Estimate form (fname/lname/phone/service;
+                  email and message optional). Allows Spanish and short notes.
+                  Does not use PalmettoAI's token or English-only rules, so the
+                  live site keeps working without a matching deploy.
+                  Strong evidence is blocked. Weak or uncertain signals are
+                  still emailed to the same recipients with a "Possible spam"
+                  subject prefix, because Railway logs are not a reliable
+                  safety net.
 
-Every blocked submission is logged with its reasons, so false positives can be
-found in the Railway deploy logs (search "Spam blocked").
+Blocked submissions are logged with their reasons (search "Spam blocked").
+Flagged maxx-pro submissions are logged as "Spam flagged" and still delivered.
 """
 import hashlib
 import hmac
@@ -316,3 +325,175 @@ def strict_reasons(data, fields, client):
     elif client.get("require_message", False):
         reasons.append("empty message")
     return reasons
+
+
+# ── maxx-estimate guard (MAXX Pro only) ───────────────────────────────────────
+# Live form at maxxprollc.com: fname, lname, phone, service required; email and
+# message optional. PalmettoAI strict mode is the wrong fit: the site does not
+# send a page token, and homeowners write in Spanish.
+#
+# Decision thresholds:
+#   block  — honeypot, known bot name, price-bot template, link in a name,
+#            markup, 3+ links, unambiguous spam phrases, rate limit, or two
+#            independent weak signals.
+#   flag   — one weak signal. Still emailed with "Possible spam" in the subject.
+#   deliver — everything else, including a new service value, a typo email,
+#            Spanish, short notes, and landlord/agency wording.
+MAXX_FORM_FIELDS = ("fname", "lname", "phone", "service")
+# Whole-message "I wanted to know your price" in Latin-script languages the
+# Robertjak bot used. A homeowner who adds the actual job still gets through.
+MAXX_PRICE_BOT_RE = re.compile(
+    r"^\W*(?:"
+    r"(?:hi|hello|hey|hola|hallo|hej|hai|bonjour|ciao|olá|ola|goedendag)[,!.\s]*)?"
+    r"(?:"
+    r"i\s+(?:just\s+)?(?:want|wanted|would like)\s+to\s+know\s+(?:your|the)\s+(?:price|prices|pricing)"
+    r"|quer[ií]a\s+saber\s+(?:tu|su|el)\s+precio"
+    r"|quer[ií]a\s+saber\s+o\s+seu\s+prezo"
+    r"|je\s+voulais\s+(?:conna[iî]tre|savoir)\s+(?:votre|ton)\s+prix"
+    r"|ich\s+wollte\s+(?:ihren|deinen|euren)\s+preis\s+(?:wissen|erfahren|kennen)"
+    r"|volevo\s+sapere\s+il\s+(?:tuo|vostro)\s+prezzo"
+    r"|ik\s+wilde\s+(?:je|uw|jouw)\s+prijs\s+weten"
+    r"|jeg\s+[øo]nskede\s+at\s+kende\s+din\s+pris"
+    r"|jag\s+ville\s+veta\s+(?:ditt|ert)\s+pris"
+    r"|saya\s+ingin\s+tahu\s+harga\s+anda"
+    r"|ek\s+wou\s+jou\s+prys\s+ken"
+    r")"
+    r"\W*$",
+    re.IGNORECASE,
+)
+# Vendor pitches. One match is a weak flag, never a block by itself.
+# Left out on purpose because a homeowner, realtor, landlord, or property
+# manager could write them: "our agency", "painting leads", bare "proxy",
+# "quick call", "I found you on Google".
+MAXX_PITCH_RES = [
+    re.compile(p, re.IGNORECASE)
+    for p in (
+        r"\blead generation\b",
+        r"\b(?:buy|buying|sell|selling|purchase|purchasing)\s+(?:exclusive\s+)?leads\b",
+        r"\b(?:exclusive|qualified)\s+leads\b",
+        r"\b(?:get|getting)\s+you\s+more\s+(?:leads|jobs|customers|clients)\b",
+        r"\bmore\s+(?:leads|jobs)\s+for\s+(?:you|your)\b",
+        r"\b(?:residential|rotating)\s+prox(?:y|ies)\b",
+        r"\b(?:buy|buying|sell|selling)\s+prox(?:y|ies)\b",
+        r"\bb2b\s+(?:data|database|contacts|leads)\b",
+        r"\b(?:email|mailing)\s+lists?\s+for\s+sale\b",
+        r"\bseo\s+services\b",
+        r"\bour\s+marketing\s+agency\b",
+        r"\bweb(?:site)?\s+design\s+services\b",
+        r"\bpartnership\s+opportunit",
+        r"\bvirtual\s+assistants?\s+(?:services|for hire)\b",
+        r"\bwhite[- ]?label\s+(?:seo|marketing|development)\b",
+        r"\bguest\s+posts?\b",
+        r"\bwe\s+(?:offer|provide|specialize in)\s+(?:seo|marketing|lead generation|web design)",
+        r"\bincrease\s+your\s+(?:sales|revenue|bookings)\b",
+        r"\b(?:scraped|purchased)\s+(?:data|contacts|emails)\b",
+        r"\bonline\s+reputation\s+management\b",
+    )
+]
+
+# Base-rule reasons that are strong enough to drop a maxx-pro submission.
+MAXX_STRONG_BASE_PREFIXES = (
+    "honeypot filled",
+    "link in name field",
+    "html/bbcode markup",
+    "price-bot template",
+    "phrases:",
+    "known bot name",
+)
+MAXX_WEAK_BASE_PREFIXES = (
+    "non-latin script",
+    "placeholder message",
+)
+
+
+def _digit_count(text):
+    return sum(1 for c in text if c.isdigit())
+
+
+def maxx_display_name(data, fields=None):
+    fields = fields or {}
+    fname = (data.get("fname") or fields.get("fname") or "").strip()
+    lname = (data.get("lname") or fields.get("lname") or "").strip()
+    combined = f"{fname} {lname}".strip()
+    return combined or (data.get("name") or fields.get("name") or "").strip()
+
+
+def maxx_recover_fields(data):
+    """Lead fields to keep in the block log so a false positive can be re-sent."""
+    keys = ("fname", "lname", "name", "phone", "email", "service", "message")
+    return {k: data.get(k, "").strip() for k in keys if str(data.get(k, "")).strip()}
+
+
+def _maxx_base_bucket(reason):
+    if reason.endswith(" links") and reason.split(" ", 1)[0].isdigit():
+        return "strong"
+    for prefix in MAXX_STRONG_BASE_PREFIXES:
+        if reason.startswith(prefix):
+            return "strong"
+    for prefix in MAXX_WEAK_BASE_PREFIXES:
+        if reason.startswith(prefix):
+            return "weak"
+    return "weak"
+
+
+def maxx_decision(data, fields, base=None, rate_limited=False):
+    """Classify a maxx-pro submission as block, flag, or deliver.
+
+    Unknown service values and imperfect emails are ignored: the form can grow
+    new options, email is optional, and the browser accepts addresses such as
+    name@domain.
+    """
+    strong, weak = [], []
+    for reason in base or []:
+        (strong if _maxx_base_bucket(reason) == "strong" else weak).append(reason)
+    if rate_limited:
+        strong.append("rate limit (>3 per 10 min from one IP)")
+
+    missing = [k for k in MAXX_FORM_FIELDS if not str(data.get(k, "")).strip()]
+    if missing:
+        weak.append("missing form fields: " + ", ".join(missing))
+
+    phone = str(data.get("phone", "")).strip()
+    if phone and _digit_count(phone) < 7:
+        weak.append("phone has too few digits")
+
+    fname = str(data.get("fname", "")).strip()
+    lname = str(data.get("lname", "")).strip()
+    combined = f"{fname} {lname}".strip()
+    for label, value in (("fname", fname), ("lname", lname), ("name", combined)):
+        low = value.lower()
+        if not value:
+            continue
+        if URL_RE.search(value):
+            strong.append(f"link in {label} field")
+        if low in BOT_NAMES:
+            strong.append(f"known bot name '{low}'")
+        elif low in PLACEHOLDER_VALUES:
+            weak.append(f"placeholder in {label} field")
+
+    message = str(data.get("message") or fields.get("message") or "").strip()
+    if message:
+        if MAXX_PRICE_BOT_RE.match(message):
+            strong.append("price-bot template")
+        hits = [rx.search(message).group(0) for rx in MAXX_PITCH_RES if rx.search(message)]
+        if hits:
+            weak.append("vendor pitch: " + ", ".join(hits[:4]))
+        if message.lower().strip(" .!") in PLACEHOLDER_VALUES:
+            weak.append("placeholder message")
+
+    # Deduplicate while preserving order.
+    strong = list(dict.fromkeys(strong))
+    weak = list(dict.fromkeys(weak))
+    if strong:
+        return "block", strong + weak
+    if len(weak) >= 2:
+        return "block", ["several independent signals"] + weak
+    if weak:
+        return "flag", weak
+    return "deliver", []
+
+
+def maxx_reasons(data, fields):
+    """All maxx-pro signals. Prefer maxx_decision() for block/flag/deliver."""
+    action, reasons = maxx_decision(data, fields)
+    return reasons if action != "deliver" else []
