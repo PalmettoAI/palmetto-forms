@@ -3,6 +3,7 @@ import os
 import json
 import resend
 import spam_filter
+import seo_check
 from flask import Flask, request, redirect, jsonify
 from flask_cors import CORS
 from waitress import serve
@@ -154,6 +155,26 @@ def token():
     """Signed page-load timestamp. form-guard.js puts it in the form's _t field;
     bots that POST straight to /submit never have one."""
     resp = jsonify({"t": spam_filter.make_token()})
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.route("/seo-check", methods=["GET"])
+def seo_check_route():
+    """Free on-page SEO snapshot for palmettoaiautomation.com/free-seo-check.html."""
+    if not seo_check.allow(client_ip()):
+        resp = jsonify({"error": "You've run several checks in a row. Try again in about 10 minutes."})
+        resp.status_code = 429
+    else:
+        try:
+            resp = jsonify(seo_check.run_limited(request.args.get("url", "")))
+        except seo_check.CheckError as e:
+            resp = jsonify({"error": str(e)})
+            resp.status_code = 400
+        except Exception as e:
+            app.logger.error(f"seo-check failed: {e!r}")
+            resp = jsonify({"error": "Something went wrong checking that site. Try again or book a free audit."})
+            resp.status_code = 500
     resp.headers["Cache-Control"] = "no-store"
     return resp
 
